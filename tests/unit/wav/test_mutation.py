@@ -7,6 +7,7 @@ changing any file format or metadata representation.
 from __future__ import annotations
 
 import struct
+from pathlib import Path
 
 import pytest
 
@@ -41,12 +42,67 @@ def test_inject_info_chunk_replacing_existing_info(write_wav, tmp_path):
     wa.inject_info_chunk(source, output, {"INAM": "New Name"})
 
     result = wa.wav_analyze(output)
-    # inject_info_chunk() appends a new LIST/INFO chunk; wav_analyze() keeps
-    # the last one seen while iterating chunks in file order, so the new
-    # value wins. Both chunks physically exist in the file (this is captured
-    # as the current, existing behavior of inject_info_chunk(), not changed
-    # here).
     assert result["info"]["INAM"] == "New Name"
+    assert _count_info_chunks(output) == 1
+
+
+def _count_info_chunks(path: str) -> int:
+    with open(path, "rb") as f:
+        chunks = wa.read_chunks(f)
+    return sum(1 for cid, _size, data in chunks if cid == "LIST" and data[:4] == b"INFO")
+
+
+def test_inject_info_chunk_repeated_saves_keep_single_info_chunk(write_wav, tmp_path):
+    source = write_wav(wavbuild.make_minimal_wav())
+    current = source
+    for i in range(3):
+        output = str(tmp_path / f"save_{i}.wav")
+        wa.inject_info_chunk(current, output, {"INAM": f"Take {i}"})
+        current = output
+
+    assert _count_info_chunks(current) == 1
+    assert wa.wav_analyze(current)["info"]["INAM"] == "Take 2"
+    with open(current, "rb") as f:
+        out_bytes = f.read()
+    assert _riff_size(out_bytes) == len(out_bytes) - 8
+
+
+def test_inject_info_chunk_in_place_does_not_grow_file(write_wav):
+    path = write_wav(wavbuild.make_minimal_wav())
+    wa.inject_info_chunk(path, path, {"INAM": "Same"})
+    size_after_first = len(Path(path).read_bytes())
+
+    wa.inject_info_chunk(path, path, {"INAM": "Same"})
+
+    assert len(Path(path).read_bytes()) == size_after_first
+
+
+def test_inject_info_chunk_keeps_adtl_list_chunk(write_wav, tmp_path):
+    info = wavbuild.make_list_info_chunk({"INAM": "Old"})
+    cue = wavbuild.make_cue_chunk([{"id": 1, "sample_offset": 4}])
+    adtl = wavbuild.make_list_adtl_chunk([(1, "Bird call")])
+    source = write_wav(wavbuild.make_minimal_wav(extra_chunks=[info, cue, adtl]))
+    output = str(tmp_path / "out.wav")
+
+    wa.inject_info_chunk(source, output, {"INAM": "New"})
+
+    result = wa.wav_analyze(output)
+    assert result["info"] == {"INAM": "New"}
+    assert result["cue_labels"] == {1: "Bird call"}
+    assert _count_info_chunks(output) == 1
+
+
+def test_inject_info_chunk_removes_all_duplicate_info_chunks(write_wav, tmp_path):
+    # Files saved by earlier versions can already hold several INFO chunks.
+    first = wavbuild.make_list_info_chunk({"INAM": "First"})
+    second = wavbuild.make_list_info_chunk({"INAM": "Second"})
+    source = write_wav(wavbuild.make_minimal_wav(extra_chunks=[first, second]))
+    output = str(tmp_path / "out.wav")
+
+    wa.inject_info_chunk(source, output, {"INAM": "Third"})
+
+    assert _count_info_chunks(output) == 1
+    assert wa.wav_analyze(output)["info"]["INAM"] == "Third"
 
 
 def test_inject_info_chunk_updates_riff_size(write_wav, tmp_path):
