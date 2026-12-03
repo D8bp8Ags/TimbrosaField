@@ -90,13 +90,63 @@ def create_info_chunk(metadata: dict[str, str | bytes]) -> bytes:
     return list_chunk
 
 
+def _rebuild_without_chunks(wav_data: bytes, drop) -> bytes:
+    """Return the chunk stream of a WAVE file without the chunks ``drop`` selects.
+
+    Walks the top-level chunks after the 12-byte RIFF/WAVE header and keeps
+    every chunk for which ``drop(chunk_id, chunk_bytes)`` is false. Padding
+    bytes of odd-sized chunks are preserved. A trailing fragment shorter than
+    a chunk header is discarded.
+
+    Args:
+        wav_data: Complete WAVE file contents.
+        drop: Callable receiving the 4-byte chunk id and the full on-disk chunk
+            bytes (header included); returns True to remove the chunk.
+
+    Returns:
+        Concatenated bytes of all kept chunks.
+    """
+    pos = 12  # Skip RIFF+size+WAVE header
+    kept = []
+    while pos + 8 <= len(wav_data):
+        chunk_id = wav_data[pos : pos + 4]
+        chunk_size = struct.unpack("<I", wav_data[pos + 4 : pos + 8])[0]
+        on_disk_size = chunk_size + (chunk_size % 2)  # padding byte for odd chunks
+        chunk_bytes = wav_data[pos : pos + 8 + on_disk_size]
+
+        if not drop(chunk_id, chunk_bytes):
+            kept.append(chunk_bytes)
+
+        pos += 8 + on_disk_size
+
+    return b"".join(kept)
+
+
+def _is_list_info_chunk(chunk_id: bytes, chunk_bytes: bytes) -> bool:
+    """Return True for a ``LIST`` chunk whose list type is ``INFO``."""
+    return chunk_id == b"LIST" and chunk_bytes[8:12] == b"INFO"
+
+
+def _is_ixml_chunk(chunk_id: bytes, chunk_bytes: bytes) -> bool:
+    """Return True for an ``iXML`` chunk."""
+    return chunk_id == b"iXML"
+
+
+def _require_wave(wav_data: bytes) -> None:
+    """Raise ValueError unless ``wav_data`` starts with a RIFF/WAVE header."""
+    if len(wav_data) < 12 or wav_data[:4] != b"RIFF" or wav_data[8:12] != b"WAVE":
+        raise ValueError("Input file is not a valid WAVE file")
+
+
 def inject_info_chunk(
     wav_path: str, output_path: str, metadata: dict[str, str | bytes]
 ) -> None:
-    """Inject LIST-INFO chunk into existing WAV file.
+    """Write a WAV file whose LIST-INFO metadata is replaced by ``metadata``.
 
-    Adds metadata to a WAV file by appending a LIST-INFO chunk.
-    Updates the RIFF size accordingly to maintain file validity.
+    Any existing LIST-INFO chunks are removed and a single new one is appended,
+    so repeated saves do not accumulate INFO chunks. Other chunks (including
+    LIST-adtl cue labels) are kept in their original order. The RIFF size is
+    recomputed from the resulting chunk stream.
 
     Args:
         wav_path: Path to input WAV file.
@@ -120,19 +170,13 @@ def inject_info_chunk(
     with open(wav_path, "rb") as f:
         wav_data = f.read()
 
-    # Validate WAVE file format
-    if not wav_data.startswith(b"RIFF") or b"WAVE" not in wav_data[:20]:
-        raise ValueError("Input file is not a valid WAVE file")
+    _require_wave(wav_data)
 
-    # Extract current RIFF size and create INFO chunk
-    riff_size = struct.unpack("<I", wav_data[4:8])[0]
-    info_chunk = create_info_chunk(metadata)
+    chunks_data = _rebuild_without_chunks(wav_data, _is_list_info_chunk)
+    chunks_data += create_info_chunk(metadata)
 
-    # Calculate new RIFF size and construct new file
-    new_riff_size = riff_size + len(info_chunk)
-    new_data = b"".join(
-        [b"RIFF", struct.pack("<I", new_riff_size), wav_data[8:], info_chunk]
-    )
+    new_riff_size = 4 + len(chunks_data)
+    new_data = b"RIFF" + struct.pack("<I", new_riff_size) + b"WAVE" + chunks_data
 
     with open(output_path, "wb") as f:
         f.write(new_data)
@@ -221,22 +265,10 @@ def inject_ixml_chunk(
     with open(wav_path, "rb") as f:
         wav_data = f.read()
 
-    if not wav_data.startswith(b"RIFF") or b"WAVE" not in wav_data[:20]:
-        raise ValueError("Input file is not a valid WAVE file")
+    _require_wave(wav_data)
 
     # Rebuild chunk stream, dropping any existing iXML chunk
-    pos = 12  # Skip RIFF+size+WAVE header
-    chunks_data = b""
-    while pos + 8 <= len(wav_data):
-        chunk_id = wav_data[pos : pos + 4]
-        chunk_size = struct.unpack("<I", wav_data[pos + 4 : pos + 8])[0]
-        on_disk_size = chunk_size + (chunk_size % 2)  # padding byte for odd chunks
-        chunk_bytes = wav_data[pos : pos + 8 + on_disk_size]
-
-        if chunk_id != b"iXML":
-            chunks_data += chunk_bytes
-
-        pos += 8 + on_disk_size
+    chunks_data = _rebuild_without_chunks(wav_data, _is_ixml_chunk)
 
     # Append fresh iXML chunk with GPS data
     chunks_data += build_ixml_chunk(gps_data)
@@ -268,18 +300,9 @@ def remove_ixml_chunk(wav_path: str, output_path: str) -> None:
     with open(wav_path, "rb") as f:
         wav_data = f.read()
 
-    if not wav_data.startswith(b"RIFF") or b"WAVE" not in wav_data[:20]:
-        raise ValueError("Input file is not a valid WAVE file")
+    _require_wave(wav_data)
 
-    pos = 12
-    chunks_data = b""
-    while pos + 8 <= len(wav_data):
-        chunk_id = wav_data[pos : pos + 4]
-        chunk_size = struct.unpack("<I", wav_data[pos + 4 : pos + 8])[0]
-        on_disk_size = chunk_size + (chunk_size % 2)
-        if chunk_id != b"iXML":
-            chunks_data += wav_data[pos : pos + 8 + on_disk_size]
-        pos += 8 + on_disk_size
+    chunks_data = _rebuild_without_chunks(wav_data, _is_ixml_chunk)
 
     new_riff_size = 4 + len(chunks_data)
     new_data = b"RIFF" + struct.pack("<I", new_riff_size) + b"WAVE" + chunks_data

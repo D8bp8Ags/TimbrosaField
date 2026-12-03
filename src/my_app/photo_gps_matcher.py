@@ -15,7 +15,6 @@ Functions:
 
 import logging
 import os
-import shutil
 import tempfile
 import urllib.parse
 import urllib.request
@@ -42,6 +41,7 @@ from PyQt5.QtWidgets import (
 )
 from my_app.ui.components import load_photo_pixmap
 from my_app.wav.analyzer import inject_ixml_chunk, remove_ixml_chunk, wav_analyze
+from my_app.wav.save_strategies import ensure_backup
 
 logger = logging.getLogger(__name__)
 
@@ -378,7 +378,8 @@ class GpsApplyWorker(QThread):
 
         Args:
             tasks:      List of dicts with keys ``wav_path`` and ``gps_data``.
-            use_backup: Whether to copy the original WAV to ``<name>.bak`` first.
+            use_backup: Whether to copy the original WAV to ``<name>.bak`` first
+                (an existing backup is kept).
         """
         super().__init__()
         self._tasks = tasks
@@ -402,7 +403,7 @@ class GpsApplyWorker(QThread):
                     gps_data["location_name"] = _geocode_cache[cache_key]
             try:
                 if self._use_backup:
-                    shutil.copy2(wav_path, wav_path + ".bak")
+                    ensure_backup(wav_path)
 
                 fd, tmp = tempfile.mkstemp(suffix=".wav", dir=os.path.dirname(wav_path))
                 os.close(fd)
@@ -446,7 +447,7 @@ class IxmlRemoveWorker(QThread):
         for i, wav_path in enumerate(self._wav_paths):
             try:
                 if self._use_backup:
-                    shutil.copy2(wav_path, wav_path + ".bak")
+                    ensure_backup(wav_path)
                 fd, tmp = tempfile.mkstemp(suffix=".wav", dir=os.path.dirname(wav_path))
                 os.close(fd)
                 try:
