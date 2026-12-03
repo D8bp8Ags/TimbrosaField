@@ -12,6 +12,34 @@ from my_app.wav.analyzer import inject_info_chunk, inject_ixml_chunk, remove_ixm
 
 logger = logging.getLogger(__name__)
 
+BACKUP_SUFFIX = ".bak"
+
+
+def ensure_backup(source_path: str) -> tuple[str, bool]:
+    """Copy ``source_path`` to ``<source_path>.bak`` unless that backup exists.
+
+    The first backup holds the original recording. Later saves must not
+    replace it with an already-edited version, so an existing backup is left
+    untouched.
+
+    Args:
+        source_path: File to back up.
+
+    Returns:
+        Tuple of the backup path and whether this call created it.
+
+    Raises:
+        OSError: If the copy fails.
+    """
+    backup_path = source_path + BACKUP_SUFFIX
+    if os.path.exists(backup_path):
+        logger.debug("Keeping existing backup: %s", os.path.basename(backup_path))
+        return backup_path, False
+
+    shutil.copy2(source_path, backup_path)
+    logger.debug("Backup created: %s", os.path.basename(backup_path))
+    return backup_path, True
+
 
 class SaveError(Exception):
     """Custom exception for save operations."""
@@ -172,7 +200,8 @@ class WavSaveStrategies:
         """Create .bak backup then replace original.
 
         Creates a backup copy with .bak extension, then overwrites original. Provides
-        safety while maintaining original filename.
+        safety while maintaining original filename. An existing .bak is never
+        overwritten, so it keeps holding the original recording across saves.
 
         Args:     source_path: Path to source WAV file     metadata: Dictionary of
         metadata to inject
@@ -182,13 +211,14 @@ class WavSaveStrategies:
         try:
             WavSaveStrategies._validate_inputs(source_path, metadata)
 
-            backup_path = source_path + ".bak"
             temp_path = source_path + ".tmp"
+            backup_created = False
+            replaced = False
 
             try:
-                # Create backup of original
-                shutil.copy2(source_path, backup_path)
-                logger.debug(f"Backup created: {os.path.basename(backup_path)}")
+                # Back up the original once; an existing .bak is kept so that
+                # repeated saves never overwrite the true original.
+                backup_path, backup_created = ensure_backup(source_path)
 
                 # Create temp file with metadata
                 WavSaveStrategies._inject_metadata_to_file(
@@ -198,6 +228,7 @@ class WavSaveStrategies:
 
                 # Replace original
                 os.replace(temp_path, source_path)
+                replaced = True
 
                 logger.info(f"Saved with backup: {os.path.basename(source_path)}")
 
@@ -215,6 +246,12 @@ class WavSaveStrategies:
                 if os.path.exists(temp_path):
                     with contextlib.suppress(Exception):
                         os.remove(temp_path)
+
+                # The original is untouched on failure, so a backup made by
+                # this call is redundant; drop it rather than leave clutter.
+                if backup_created and not replaced:
+                    with contextlib.suppress(OSError):
+                        os.remove(source_path + BACKUP_SUFFIX)
 
         except (OSError, struct.error, SaveError) as e:
             logger.error(f"Error in save_with_backup: {e}")
@@ -358,12 +395,17 @@ class WavSaveStrategies:
         if not isinstance(metadata, dict):
             raise SaveError("Metadata must be a dictionary")
 
-        # Check if we can read the source file
+        # Check if we can read the source file and that it is a RIFF/WAVE file
         try:
             with open(source_path, "rb") as f:
-                f.read(12)  # Read WAV header
+                header = f.read(12)
         except OSError as e:
             raise SaveError(f"Cannot read source file: {e}") from e
+
+        if len(header) < 12 or header[:4] != b"RIFF" or header[8:12] != b"WAVE":
+            raise SaveError(
+                f"Not a valid WAVE file: {os.path.basename(source_path)}"
+            )
 
     @staticmethod
     def _ensure_unique_filename(target_path: str) -> str:
@@ -405,7 +447,7 @@ class WavSaveStrategies:
             inject_info_chunk(source_path, target_path, metadata)
         except ImportError:
             raise SaveError("wav_analyzer module not available") from None
-        except (OSError, struct.error) as e:
+        except (OSError, struct.error, ValueError) as e:
             raise SaveError(f"Failed to inject metadata: {e}") from e
 
     @staticmethod
